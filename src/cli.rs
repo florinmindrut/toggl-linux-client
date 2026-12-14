@@ -21,6 +21,12 @@ pub enum SubCommand {
     Start,
     #[clap(about = "Update the application")]
     SelfUpdate,
+    #[cfg(target_os = "linux")]
+    #[clap(about = "Show or hide the tracker window")]
+    ToggleWindow,
+    #[cfg(target_os = "linux")]
+    #[clap(about = "Start or stop the timer in the running tracker")]
+    ToggleTimer,
 }
 
 impl CliArgs {
@@ -31,7 +37,40 @@ impl CliArgs {
                 run_update();
                 Some(())
             }
+            #[cfg(target_os = "linux")]
+            Some(SubCommand::ToggleWindow) => {
+                run_action(crate::run_lock::Request::ToggleWindow, true)
+            }
+            #[cfg(target_os = "linux")]
+            Some(SubCommand::ToggleTimer) => {
+                run_action(crate::run_lock::Request::ToggleTimer, false)
+            }
             None | Some(SubCommand::Start) => None,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_wraps)]
+fn run_action(
+    request: crate::run_lock::Request,
+    launch_if_missing: bool,
+) -> Option<()> {
+    use crate::run_lock::PingResult;
+    match crate::run_lock::send_action(request) {
+        Ok(PingResult::Alive) => Some(()),
+        Ok(PingResult::NotFound) if launch_if_missing => None,
+        Ok(PingResult::NotFound) => {
+            eprintln!("Open Toggl Tracker before using the timer shortcut.");
+            std::process::exit(1);
+        }
+        Ok(status) => {
+            eprintln!("Toggl Tracker did not respond: {status:?}");
+            std::process::exit(1);
+        }
+        Err(error) => {
+            eprintln!("Could not contact Toggl Tracker: {error}");
+            std::process::exit(1);
         }
     }
 }

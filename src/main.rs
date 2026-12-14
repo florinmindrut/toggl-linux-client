@@ -17,7 +17,6 @@ use std::sync::LazyLock;
 
 use clap::{crate_version, Parser as _};
 use entities::Preferences;
-use iced::alignment::Horizontal;
 use iced::futures::StreamExt as _;
 use iced::keyboard::key::Named as NamedKey;
 use iced::stream::try_channel;
@@ -25,7 +24,7 @@ use iced::widget::{
     button, center, column, container, horizontal_rule, row, scrollable, text,
 };
 use iced::window::settings::PlatformSpecific;
-use iced::{keyboard, window, Center, Element, Fill, Padding, Task as Command};
+use iced::{keyboard, window, Center, Element, Fill, Task as Command};
 use iced_aw::menu;
 use iced_fonts::Bootstrap;
 use itertools::Itertools as _;
@@ -38,6 +37,8 @@ use widgets::{default_button_text, menu_button, menu_icon};
 mod cli;
 mod customization;
 mod entities;
+#[cfg(target_os = "linux")]
+mod linux_desktop;
 mod run_lock;
 mod screens;
 mod state;
@@ -88,29 +89,48 @@ pub fn main() -> iced::Result {
             );
         }
     }
+    let settings = iced::Settings {
+        default_text_size: 14.into(),
+        fonts: vec![
+            iced_fonts::BOOTSTRAP_FONT_BYTES.into(),
+            iced_fonts::REQUIRED_FONT_BYTES.into(),
+        ],
+        ..Default::default()
+    };
+
+    #[cfg(target_os = "linux")]
+    return iced::daemon(
+        |app: &App, _| app.title(),
+        App::update,
+        App::window_view,
+    )
+    .subscription(App::subscription)
+    .theme(|app: &App, _| app.theme())
+    .settings(settings)
+    .run_with(App::new);
+
+    #[cfg(not(target_os = "linux"))]
     iced::application(App::title, App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
-        .settings(iced::Settings {
-            default_text_size: 14.into(),
-            fonts: vec![
-                iced_fonts::BOOTSTRAP_FONT_BYTES.into(),
-                iced_fonts::REQUIRED_FONT_BYTES.into(),
-            ],
-            ..Default::default()
-        })
-        .window(window::Settings {
-            size: (400.0, 600.0).into(),
-            platform_specific: platform_specific(),
-            ..Default::default()
-        })
+        .settings(settings)
+        .window(window_settings())
         .run_with(App::new)
+}
+
+fn window_settings() -> window::Settings {
+    window::Settings {
+        size: (440.0, 640.0).into(),
+        platform_specific: platform_specific(),
+        exit_on_close_request: !cfg!(target_os = "linux"),
+        ..Default::default()
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn platform_specific() -> PlatformSpecific {
     PlatformSpecific {
-        application_id: "toggl".to_owned(),
+        application_id: "toggl-tracker".to_owned(),
         ..Default::default()
     }
 }
@@ -132,6 +152,10 @@ struct App {
     screen: Screen,
     window_id: Option<window::Id>,
     error: String,
+    timer_busy: bool,
+    syncing: bool,
+    #[cfg(target_os = "linux")]
+    tray_available: bool,
 }
 
 // There's one instance of this enum at a time, no need to box
@@ -150,6 +174,7 @@ enum Screen {
 enum Message {
     Loaded(Result<Box<State>, StatePersistenceError>),
     DataFetched(ExtendedMe),
+    FetchFailed(String),
     LoginProxy(LoginScreenMessage),
     TimeEntryProxy(TimeEntryMessage),
     EditTimeEntryProxy(EditTimeEntryMessage),
@@ -160,6 +185,14 @@ enum Message {
     LoadedMore(Vec<TimeEntry>),
     Tick,
     Focus,
+    #[cfg(target_os = "linux")]
+    Desktop(linux_desktop::Event),
+    #[cfg(target_os = "linux")]
+    CloseRequested(window::Id),
+    TimerFinished {
+        result: Result<EntryEditInfo, String>,
+        clear_draft: bool,
+    },
     Quit,
     Reload,
     Logout(String),
@@ -167,6 +200,7 @@ enum Message {
     NewProfile,
     Discarded,
     Error(String),
+    #[cfg(not(target_os = "linux"))]
     WindowIdReceived(Option<window::Id>),
     SelectWorkspace(WorkspaceId),
     SelectProject(Option<ProjectId>),
@@ -192,13 +226,74 @@ static DEFAULT_ICON: LazyLock<window::Icon> = LazyLock::new(|| {
 
 impl App {
     pub fn new() -> (Self, Command<Message>) {
+        #[allow(unused_mut)]
+        let mut app = Self::default();
+        #[cfg(target_os = "linux")]
+        let open = app.open_window();
+        #[cfg(not(target_os = "linux"))]
+        let open = iced::window::get_latest().map(Message::WindowIdReceived);
         (
-            Self::default(),
+            app,
             Command::batch(vec![
                 Command::perform(State::load(), Message::Loaded),
-                iced::window::get_latest().map(Message::WindowIdReceived),
+                open,
             ]),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_window(&mut self) -> Command<Message> {
+        let (id, task) = window::open(window::Settings {
+            icon: Some(self.icon()),
+            ..window_settings()
+        });
+        self.window_id = Some(id);
+        task.map(|_| Message::Discarded)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hide_window(&mut self) -> Command<Message> {
+        self.window_id
+            .take()
+            .map_or_else(Command::none, window::close)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn desktop_event(
+        &mut self,
+        event: linux_desktop::Event,
+    ) -> Command<Message> {
+        use linux_desktop::Event;
+        match event {
+            Event::Available(available) => {
+                let lost_tray = self.tray_available && !available;
+                self.tray_available = available;
+                if lost_tray && self.window_id.is_none() {
+                    return self.open_window();
+                }
+            }
+            Event::ToggleWindow => {
+                return if self.window_id.is_some() {
+                    self.hide_window()
+                } else {
+                    self.open_window()
+                };
+            }
+            Event::ToggleTimer => {
+                if !matches!(self.screen, Screen::Loaded(_)) {
+                    return self.update(Message::Focus);
+                }
+                let action =
+                    if self.state.current_profile().running_entry.is_some() {
+                        RunningEntryMessage::Stop
+                    } else {
+                        RunningEntryMessage::Create
+                    };
+                return self.update(Message::RunningEntryProxy(action));
+            }
+            Event::Quit => return iced::exit(),
+        }
+        Command::none()
     }
 
     pub fn title(&self) -> String {
@@ -225,7 +320,26 @@ impl App {
 
     #[expect(clippy::too_many_lines)]
     pub fn update(&mut self, message: Message) -> Command<Message> {
+        if self.timer_busy
+            && matches!(
+                &message,
+                Message::TimeEntryProxy(
+                    TimeEntryMessage::Edit(_) | TimeEntryMessage::Duplicate(_)
+                ) | Message::RunningEntryProxy(
+                    RunningEntryMessage::StartEditing(_)
+                ) | Message::Reload
+                    | Message::SelectWorkspace(_)
+                    | Message::SelectProfile(_)
+                    | Message::Logout(_)
+                    | Message::NewProfile
+                    | Message::OpenLegalScreen
+            )
+        {
+            return Command::none();
+        }
+
         match message {
+            #[cfg(not(target_os = "linux"))]
             Message::WindowIdReceived(id) => {
                 debug!("Setting window id to {id:?}");
                 self.window_id = id;
@@ -235,33 +349,63 @@ impl App {
             }
             Message::Focus => {
                 if let Some(id) = self.window_id {
-                    debug!("Received a focus request");
-                    return window::maximize::<()>(id, false)
-                        .chain(window::gain_focus(id))
-                        .map(|()| Message::Discarded);
+                    return window::minimize::<Message>(id, false)
+                        .chain(window::gain_focus(id));
                 }
-                log::warn!("Ignored a focus request: no window id yet.");
-                // Retry a bit later
-                return Command::future(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(100))
+                #[cfg(target_os = "linux")]
+                return self.open_window();
+                #[cfg(not(target_os = "linux"))]
+                {
+                    log::warn!("Ignored a focus request: no window id yet.");
+                    // Retry a bit later
+                    return Command::future(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            100,
+                        ))
                         .await;
-                    Message::Focus
-                });
+                        Message::Focus
+                    });
+                }
             }
-            Message::Quit => {
-                if let Some(id) = self.window_id {
-                    debug!("Closing as requested");
-                    return window::close(id);
+            #[cfg(target_os = "linux")]
+            Message::Desktop(event) => return self.desktop_event(event),
+            #[cfg(target_os = "linux")]
+            Message::CloseRequested(id) => {
+                if self.window_id == Some(id) {
+                    return if self.tray_available {
+                        self.hide_window()
+                    } else {
+                        iced::exit()
+                    };
                 }
-                log::warn!("Ignored a close request: no window id yet.");
-                // Retry a bit later
-                return Command::future(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(100))
-                        .await;
-                    Message::Quit
-                });
+            }
+            Message::Quit => return iced::exit(),
+            Message::TimerFinished {
+                result,
+                clear_draft,
+            } => {
+                self.timer_busy = false;
+                match result {
+                    Ok(change) => {
+                        if clear_draft {
+                            if let Screen::Loaded(state) = &mut self.screen {
+                                state.running_entry_widget.clear_draft();
+                            }
+                        }
+                        return self.update(Message::OptimisticUpdate(change));
+                    }
+                    Err(error) => {
+                        #[cfg(target_os = "linux")]
+                        if self.window_id.is_none() {
+                            self.error = error;
+                            return self.open_window();
+                        }
+                        return self.update(Message::Error(error));
+                    }
+                }
             }
             Message::DataFetched(context) => {
+                self.syncing = false;
                 info!("Loaded initial data.");
                 if !matches!(&self.screen, Screen::Loaded(_)) {
                     self.screen = Screen::Loaded(TemporaryState::default());
@@ -288,6 +432,10 @@ impl App {
             }
             Message::LogoutDone | Message::NewProfile => {
                 self.screen = Screen::Unauthed(LoginScreen::new());
+            }
+            Message::FetchFailed(error) => {
+                self.syncing = false;
+                return self.update(Message::Error(error));
             }
             Message::Error(e) => {
                 error!("Received generic error: {e}");
@@ -320,6 +468,7 @@ impl App {
                 }
                 let api_token = state.api_token();
                 self.state = *state;
+                self.syncing = true;
                 return Command::future(Self::load_everything(api_token));
             }
             Message::Loaded(Err(ref e)) => {
@@ -354,41 +503,78 @@ impl App {
                     self.begin_edit(e);
                 }
                 Message::TimeEntryProxy(TimeEntryMessage::Duplicate(e)) => {
+                    if self.syncing {
+                        return Command::none();
+                    }
+                    self.timer_busy = true;
                     let token = self.state.api_token();
-                    return Command::future(async move {
-                        let client = Client::from_api_token(&token);
-                        let fut = e.duplicate(&client);
-                        match fut.await {
-                            Ok(new_entry) => {
-                                Message::OptimisticUpdate(EntryEditInfo {
+                    return Command::perform(
+                        async move {
+                            let client = Client::from_api_token(&token);
+                            e.duplicate(&client)
+                                .await
+                                .map(|entry| EntryEditInfo {
                                     action: EntryEditAction::Create,
-                                    entry: new_entry,
+                                    entry,
                                 })
-                            }
-                            Err(err) => Message::Error(err.to_string()),
-                        }
-                    });
+                                .map_err(|error| error.to_string())
+                        },
+                        |result| Message::TimerFinished {
+                            result,
+                            clear_draft: false,
+                        },
+                    );
                 }
 
-                Message::RunningEntryProxy(inner) => match inner {
-                    RunningEntryMessage::StartEditing(entry) => {
-                        self.begin_edit(*entry);
-                    }
-                    RunningEntryMessage::Error(err) => {
-                        return Command::done(Message::Error(err));
-                    }
-                    RunningEntryMessage::SyncUpdate(change) => {
-                        return Command::done(Message::OptimisticUpdate(
-                            change,
-                        ));
-                    }
-                    other => {
-                        return temp_state
-                            .running_entry_widget
-                            .update(other, &self.state)
-                            .map(Message::RunningEntryProxy);
-                    }
-                },
+                Message::RunningEntryProxy(inner) => {
+                    return match inner {
+                        RunningEntryMessage::StartEditing(entry) => {
+                            self.begin_edit(*entry);
+                            Command::none()
+                        }
+                        RunningEntryMessage::Create
+                        | RunningEntryMessage::Stop
+                            if self.timer_busy || self.syncing =>
+                        {
+                            Command::none()
+                        }
+                        RunningEntryMessage::Create
+                            if self
+                                .state
+                                .current_profile()
+                                .running_entry
+                                .is_some() =>
+                        {
+                            Command::none()
+                        }
+                        RunningEntryMessage::Stop
+                            if self
+                                .state
+                                .current_profile()
+                                .running_entry
+                                .is_none() =>
+                        {
+                            Command::none()
+                        }
+                        RunningEntryMessage::Create
+                        | RunningEntryMessage::Stop => {
+                            self.timer_busy = true;
+                            let clear_draft =
+                                matches!(inner, RunningEntryMessage::Create);
+                            temp_state
+                                .running_entry_widget
+                                .change_timer(&inner, &self.state)
+                                .map(move |result| Message::TimerFinished {
+                                    result,
+                                    clear_draft,
+                                })
+                        }
+                        RunningEntryMessage::EditDraft(text) => {
+                            temp_state.running_entry_widget.set_draft(text);
+                            Command::none()
+                        }
+                    };
+                }
 
                 Message::CustomizationProxy(inner) => match inner {
                     CustomizationMessage::Save => {
@@ -535,12 +721,18 @@ impl App {
         })
     }
 
-    fn load_entries(&self) -> Command<Message> {
+    fn load_entries(&mut self) -> Command<Message> {
+        self.syncing = true;
         Command::future(Self::load_everything(self.state.api_token()))
     }
 
     fn begin_edit(&mut self, entry: TimeEntry) {
         self.screen = Screen::EditEntry(EditTimeEntry::new(entry, &self.state));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn window_view(&self, _: window::Id) -> Element<'_, Message> {
+        self.view()
     }
 
     pub fn view(&self) -> Element<'_, Message> {
@@ -571,7 +763,7 @@ impl App {
                                 .then_some(Message::LoadMore)
                         )
                         .style(button::secondary)]
-                    .padding([10, 10]),
+                    .padding([10, 0]),
                 );
                 let error_repr = if self.error.is_empty() {
                     None
@@ -582,26 +774,43 @@ impl App {
                     )
                 };
 
+                let total =
+                    duration_to_hm(&self.state.current_profile().week_total());
+                let header = row![
+                    text("Toggl Tracker").size(22),
+                    container(text(format!("This week  {total}")).size(13))
+                        .align_right(Fill),
+                ]
+                .align_y(iced::Center)
+                .spacing(8);
+                #[allow(unused_mut)]
+                let mut toolbar = row![self.menu()].align_y(iced::Center);
+                #[cfg(target_os = "linux")]
+                if self.tray_available {
+                    toolbar = toolbar.push(
+                        button("Minimize to tray")
+                            .style(button::secondary)
+                            .on_press(Message::Desktop(
+                                linux_desktop::Event::ToggleWindow,
+                            )),
+                    );
+                }
                 container(
-                    column![self.menu()]
+                    column![header, toolbar]
                         .push(
                             temp_state
                                 .running_entry_widget
-                                .view(&self.state)
+                                .view(
+                                    &self.state,
+                                    self.timer_busy || self.syncing,
+                                )
                                 .map(Message::RunningEntryProxy),
                         )
                         .push_maybe(error_repr)
-                        .push(container(scrollable(content)).style(|_| {
-                            container::Style {
-                                border: iced::Border {
-                                    color: iced::color!(0x0000cd),
-                                    width: 0.5,
-                                    radius: 0.into(),
-                                },
-                                ..container::Style::default()
-                            }
-                        })),
+                        .push(text("Activity").size(16))
+                        .push(scrollable(content.spacing(6))),
                 )
+                .padding(16)
                 .center_x(Fill)
                 .into()
             }
@@ -655,6 +864,8 @@ impl App {
                 top_level_menu_text(&"Info", Message::Discarded),
                 menu::Menu::new(vec![
                     menu::Item::new(menu_text(&"Reload", Message::Reload)),
+                    #[cfg(target_os = "linux")]
+                    menu::Item::new(menu_text(&"Quit", Message::Quit)),
                     menu::Item::with_menu(
                         menu_text(&"Workspaces", Message::Discarded),
                         ws_menu,
@@ -702,7 +913,6 @@ impl App {
             self.state
                 .customization()
                 .view(&Message::CustomizationProxy),
-            self.week_total(),
         ])
         .width(iced::Length::Fill)
         .style(|theme: &iced::Theme, status: iced_aw::style::Status| {
@@ -756,29 +966,11 @@ impl App {
         menu::Menu::new(items).max_width(200.0)
     }
 
-    fn week_total(
-        &self,
-    ) -> menu::Item<'_, Message, iced::Theme, iced::Renderer> {
-        let duration =
-            duration_to_hm(&self.state.current_profile().week_total());
-        menu::Item::new(
-            menu_button(
-                default_button_text(&format!("Week total: {duration}",))
-                    .align_x(Horizontal::Right)
-                    .width(iced::Length::Fill),
-                None,
-            )
-            .style(|theme, _| button::text(theme, button::Status::Active)),
-        )
-    }
-
     fn day_group<'a>(
         &self,
         start: chrono::NaiveDate,
         tasks: impl Iterator<Item = &'a TimeEntry>,
     ) -> Element<'a, Message> {
-        const TOP_OFFSET: f32 = 8.0;
-
         let mut total = 0i64;
         let tasks_rendered: Vec<_> = tasks
             .inspect(|task| total += task.duration)
@@ -790,38 +982,25 @@ impl App {
                 ]
             })
             .collect();
-        let summary_container_style = |theme: &iced::Theme| {
-            let color = theme.extended_palette().secondary.weak;
-            container::Style {
-                background: Some(color.color.into()),
-                text_color: Some(color.text),
-                ..container::Style::default()
-            }
-        };
         column(
             std::iter::once(
-                row!(
-                    container(text(
-                        self.state.customization().format_date(start)
-                    ))
-                    .align_left(iced::Length::Shrink)
-                    .padding(Padding {
-                        left: 10.0,
-                        top: TOP_OFFSET,
-                        ..Padding::default()
-                    })
-                    .style(summary_container_style),
-                    container(text(duration_to_hms(
-                        &chrono::Duration::seconds(total)
-                    )))
-                    .align_right(iced::Length::Fill)
-                    .padding(Padding {
-                        right: 20.0,
-                        top: TOP_OFFSET,
-                        ..Padding::default()
-                    })
-                    .style(summary_container_style)
+                container(
+                    row![
+                        text(self.state.customization().format_date(start))
+                            .size(13),
+                        container(
+                            text(duration_to_hms(&chrono::Duration::seconds(
+                                total
+                            )))
+                            .size(13)
+                        )
+                        .align_right(Fill),
+                    ]
+                    .spacing(8),
                 )
+                .padding([8, 10])
+                .width(Fill)
+                .style(container::rounded_box)
                 .into(),
             )
             .chain(tasks_rendered),
@@ -839,13 +1018,17 @@ impl App {
                 me.preferences = prefs;
                 Message::DataFetched(me)
             }
-            Err(e) => Message::Error(e.to_string()),
+            Err(e) => Message::FetchFailed(e.to_string()),
         }
     }
 
     pub fn subscription(_self: &Self) -> iced::Subscription<Message> {
         use iced::keyboard::{on_key_press, Key};
-        iced::Subscription::batch(vec![
+        let subscriptions = vec![
+            #[cfg(target_os = "linux")]
+            linux_desktop::subscription().map(Message::Desktop),
+            #[cfg(target_os = "linux")]
+            window::close_requests().map(Message::CloseRequested),
             iced::time::every(std::time::Duration::from_secs(1))
                 .map(|_| Message::Tick),
             on_key_press(|key, modifiers| {
@@ -865,9 +1048,17 @@ impl App {
             iced::Subscription::run_with_id(
                 0,
                 try_channel(1, run_lock::listener).map(|r| match r {
-                    Ok(run_lock::ListenerMessage::AnotherStarted) => {
+                    Ok(run_lock::Request::Focus) => {
                         // Prevented launching another window, bring this to front
                         Message::Focus
+                    }
+                    #[cfg(target_os = "linux")]
+                    Ok(run_lock::Request::ToggleTimer) => {
+                        Message::Desktop(linux_desktop::Event::ToggleTimer)
+                    }
+                    #[cfg(target_os = "linux")]
+                    Ok(run_lock::Request::ToggleWindow) => {
+                        Message::Desktop(linux_desktop::Event::ToggleWindow)
                     }
                     Err(run_lock::ListenerStartError::AlreadyExists) => {
                         // Another instance has started after our initial ping
@@ -876,14 +1067,28 @@ impl App {
                     _ => Message::Discarded,
                 }),
             ),
-        ])
+        ];
+        iced::Subscription::batch(subscriptions)
     }
 
     pub fn theme(&self) -> iced::Theme {
+        static LIGHT: LazyLock<iced::Theme> = LazyLock::new(|| {
+            let mut palette = iced::Theme::Light.palette();
+            palette.primary = iced::color!(0x5842b5);
+            palette.background = iced::color!(0xf8f7fc);
+            palette.text = iced::color!(0x221b36);
+            iced::Theme::custom("Toggl Tracker Light".to_owned(), palette)
+        });
+        static DARK: LazyLock<iced::Theme> = LazyLock::new(|| {
+            let mut palette = iced::Theme::Dark.palette();
+            palette.primary = iced::color!(0xb6a4ff);
+            iced::Theme::custom("Toggl Tracker Dark".to_owned(), palette)
+        });
+
         if self.state.customization().dark_mode {
-            iced::Theme::Dracula
+            DARK.clone()
         } else {
-            iced::Theme::Light
+            LIGHT.clone()
         }
     }
 }

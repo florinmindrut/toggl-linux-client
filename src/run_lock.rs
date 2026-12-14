@@ -1,200 +1,211 @@
-/// Prevent opening multiple app windows
+/// Keep a single tracker instance and forward local desktop actions.
 use std::io;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::time::Duration;
 
-use iced::futures::channel::mpsc::Sender;
-use iced::futures::SinkExt as _;
-use interprocess::local_socket::tokio::prelude::*;
-use interprocess::local_socket::tokio::Stream;
+use iced::futures::{channel::mpsc::Sender, SinkExt as _};
+use interprocess::local_socket::tokio::{prelude::*, Stream};
 use interprocess::local_socket::{
-    GenericFilePath, GenericNamespaced, ListenerOptions, Name,
+    GenericFilePath, GenericNamespaced, ListenerOptions, Name, ToFsName,
 };
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::Mutex;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const SOCK_NAME: &str = "toggl.sock";
 const SOCK_PATH: &str = "/tmp/toggl.sock";
+const ACK: &[u8; 4] = b"ACK\n";
+const TIMEOUT: Duration = Duration::from_secs(1);
 
-const PING_MESSAGE: &[u8] = b"PING\n";
-const ACK_MESSAGE: &[u8] = b"ACK\n";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum ListenerMessage {
-    /// Someone tried to launch another window
-    AnotherStarted,
-    /// Something went wrong when handling a socket message or connection
-    Error,
-    /// Received unrecognized message via our socket
-    Unknown,
+#[derive(Clone, Copy, Debug)]
+pub enum Request {
+    Focus,
+    #[cfg(target_os = "linux")]
+    ToggleWindow,
+    #[cfg(target_os = "linux")]
+    ToggleTimer,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+impl Request {
+    const fn bytes(self) -> [u8; 5] {
+        match self {
+            Self::Focus => *b"PING\n",
+            #[cfg(target_os = "linux")]
+            Self::ToggleWindow => *b"WNDW\n",
+            #[cfg(target_os = "linux")]
+            Self::ToggleTimer => *b"TIME\n",
+        }
+    }
+
+    const fn from_bytes(bytes: [u8; 5], private_socket: bool) -> Option<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = private_socket;
+        match &bytes {
+            b"PING\n" => Some(Self::Focus),
+            #[cfg(target_os = "linux")]
+            b"WNDW\n" if private_socket => Some(Self::ToggleWindow),
+            #[cfg(target_os = "linux")]
+            b"TIME\n" if private_socket => Some(Self::ToggleTimer),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum ListenerStartError {
-    /// Failed to bind to the socket, another instance is already running
     AlreadyExists,
-    /// Failed to bind to the socket for some other reason
     Error,
 }
 
 impl From<io::Error> for ListenerStartError {
-    fn from(_value: io::Error) -> Self {
+    fn from(error: io::Error) -> Self {
+        log::warn!("Tracker socket: {error}");
         Self::Error
     }
 }
 
 pub async fn listener(
-    report_to: Sender<ListenerMessage>,
+    report_to: Sender<Request>,
 ) -> Result<(), ListenerStartError> {
-    //! Background socket server to notify other window candidates
-    //! that we're still alive.
+    let (path, private_socket) = socket_path();
+    let name = socket_name(path.clone())?;
 
-    let name = get_sock_name()?;
-
-    let opts = || ListenerOptions::new().name(name.clone());
-    let listener = match opts().create_tokio() {
-        // If we found a socket in use, that can mean one of two things:
-        // either another instance is running (race condition after a preceding check)
-        // or it crashed hard and failed to clean up.
-        // Ping again to figure out which one is the real cause.
-        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-            log::info!("Socket is occupied by another instance.");
-            match ping_other().await {
+    let options = || ListenerOptions::new().name(name.clone());
+    let listener = match options().create_tokio() {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            match ping_other(name.clone(), Request::Focus).await {
                 Ok(PingResult::Alive) => {
                     return Err(ListenerStartError::AlreadyExists)
                 }
-                _ if std::fs::exists(SOCK_PATH).is_ok_and(|v| v) => {
-                    std::fs::remove_file(SOCK_PATH)?;
-                    opts().create_tokio()
+                Ok(PingResult::NotFound) if path.is_some() => {
+                    std::fs::remove_file(path.expect("filesystem socket"))?;
+                    options().create_tokio()
                 }
-                _ => return Err(e.into()),
+                _ => return Err(error.into()),
             }
         }
-        v => v,
+        result => result,
     }?;
 
-    log::debug!("Singleton server running at {SOCK_NAME}");
-
-    let sender_arc = Arc::new(Mutex::new(report_to));
     loop {
-        let mut conn = match listener.accept().await {
-            Ok(c) => c,
-            Err(e) => {
-                log::error!("Singleton server unable to accept an incoming connection: {e}");
-                if let Err(next_err) =
-                    sender_arc.lock().await.send(ListenerMessage::Error).await
-                {
-                    log::error!("Unable to forward notification to the main window: {next_err}");
-                }
-                continue;
-            }
-        };
-
-        let sender_arc_clone = sender_arc.clone();
+        let mut connection = listener.accept().await?;
+        let mut output = report_to.clone();
         tokio::spawn(async move {
-            let mut buffer = String::with_capacity(6);
-            let mut recver = BufReader::new(&conn);
-            let msg = if let Err(e) = recver.read_line(&mut buffer).await {
-                log::error!("Singleton server unable to read from incoming connection: {e}");
-                ListenerMessage::Error
-            } else if buffer
-                == String::from_utf8(PING_MESSAGE.to_vec()).unwrap()
-            {
-                if let Err(e) = conn.write_all(ACK_MESSAGE).await {
-                    log::error!("Singleton server unable to ack a ping: {e}");
-                    ListenerMessage::Error
-                } else {
-                    log::info!(
-                        "Singleton server prevented launching another instance"
-                    );
-                    ListenerMessage::AnotherStarted
-                }
-            } else {
-                log::warn!("Singleton server received an unrecognized message: {buffer}");
-                ListenerMessage::Unknown
+            let exchange = async {
+                let mut bytes = [0; 5];
+                connection.read_exact(&mut bytes).await?;
+                let Some(request) = Request::from_bytes(bytes, private_socket)
+                else {
+                    return Ok(());
+                };
+                output.send(request).await.map_err(io::Error::other)?;
+                connection.write_all(ACK).await
             };
-            if let Err(e) = sender_arc_clone.lock().await.send(msg).await {
-                log::error!(
-                    "Unable to forward notification to the main window: {e}"
-                );
-            }
+            let _ = tokio::time::timeout(TIMEOUT, exchange).await;
         });
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PingResult {
-    /// Found another running instance that acknowledged our ping
     Alive,
-    /// Something is listening on the socket but does not accept our connection
     Dead,
-    /// No other instance found
     NotFound,
-    /// ACK message not recognized
     Hacked,
 }
 
 #[tokio::main]
 pub async fn ping_other_sync() -> io::Result<PingResult> {
-    ping_other().await
+    ping_other(socket_name(socket_path().0)?, Request::Focus).await
 }
 
-pub async fn ping_other() -> io::Result<PingResult> {
-    //! Is there another running window of the app?
-    let name = get_sock_name()?;
+#[cfg(target_os = "linux")]
+#[tokio::main]
+pub async fn send_action(request: Request) -> io::Result<PingResult> {
+    let (path, private_socket) = socket_path();
+    if !private_socket {
+        return Err(io::Error::other(
+            "A private XDG runtime directory is required",
+        ));
+    }
+    ping_other(socket_name(path)?, request).await
+}
 
-    let conn = match tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        Stream::connect(name),
-    )
-    .await
-    {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
-            return if e.kind() == io::ErrorKind::ConnectionRefused {
-                log::debug!("No running instance found");
-                Ok(PingResult::NotFound)
-            } else {
-                log::warn!("Unable to connect to a running instance for unknown reason: {e}");
-                Err(e)
+async fn ping_other(
+    name: Name<'_>,
+    request: Request,
+) -> io::Result<PingResult> {
+    let mut connection =
+        match tokio::time::timeout(TIMEOUT, Stream::connect(name)).await {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+            {
+                return Ok(PingResult::NotFound);
             }
-        }
-        Err(_) => {
-            // If this times out, we might be looking at a dead old instance.
-            // However, it won't actually happen on Linux: connection is implemented
-            // via spawn_blocking there.
-            log::warn!("Connection to a running instance timed out");
-            return Ok(PingResult::Dead);
-        }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Ok(PingResult::Dead),
+        };
+
+    let mut ack = [0; 4];
+    let exchange = async {
+        connection.write_all(&request.bytes()).await?;
+        connection.read_exact(&mut ack).await
     };
-
-    // We have connected successfully.
-    let (recver, mut sender) = conn.split();
-
-    sender.write_all(PING_MESSAGE).await?;
-
-    let mut buffer = String::with_capacity(6);
-    let mut recver = BufReader::new(recver);
-    recver.read_line(&mut buffer).await?;
-
-    let check_result = if buffer
-        == String::from_utf8(ACK_MESSAGE.to_vec()).unwrap()
-    {
-        log::info!("Another instance is already running");
-        PingResult::Alive
-    } else {
-        log::warn!("Unrecognized message from a running instance: {buffer}");
-        PingResult::Hacked
-    };
-
-    drop((recver, sender));
-
-    Ok(check_result)
+    match tokio::time::timeout(TIMEOUT, exchange).await {
+        Ok(Ok(_)) if &ack == ACK => Ok(PingResult::Alive),
+        Ok(Ok(_)) => Ok(PingResult::Hacked),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Ok(PingResult::Dead),
+    }
 }
 
-fn get_sock_name() -> io::Result<Name<'static>> {
-    if GenericNamespaced::is_supported() {
-        SOCK_NAME.to_ns_name::<GenericNamespaced>()
-    } else {
-        SOCK_PATH.to_fs_name::<GenericFilePath>()
+#[cfg(target_os = "linux")]
+fn private_runtime_socket() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dirs = directories_next::BaseDirs::new()?;
+    let runtime = dirs.runtime_dir()?;
+    let metadata = runtime.metadata().ok()?;
+    (runtime.is_absolute()
+        && metadata.is_dir()
+        && metadata.permissions().mode() & 0o777 == 0o700)
+        .then(|| runtime.join("toggl-tracker.sock"))
+}
+
+fn socket_path() -> (Option<PathBuf>, bool) {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = private_runtime_socket() {
+        return (Some(path), true);
+    }
+    (
+        (!GenericNamespaced::is_supported()).then(|| SOCK_PATH.into()),
+        false,
+    )
+}
+
+fn socket_name(path: Option<PathBuf>) -> io::Result<Name<'static>> {
+    path.map_or_else(
+        || SOCK_NAME.to_ns_name::<GenericNamespaced>(),
+        ToFsName::to_fs_name::<GenericFilePath>,
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::Request;
+
+    #[test]
+    fn only_a_private_socket_accepts_desktop_actions() {
+        assert!(matches!(
+            Request::from_bytes(*b"PING\n", false),
+            Some(Request::Focus)
+        ));
+        for action in [Request::ToggleWindow, Request::ToggleTimer] {
+            assert!(Request::from_bytes(action.bytes(), false).is_none());
+            assert!(Request::from_bytes(action.bytes(), true).is_some());
+        }
+        assert!(Request::from_bytes(*b"NOPE\n", true).is_none());
     }
 }

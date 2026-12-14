@@ -28,29 +28,58 @@ impl CustomWidget<LoginScreenMessage> for LoginScreen {
     fn view(&self, _state: &State) -> Element<'_, LoginScreenMessage> {
         use LoginScreenMessage::*;
 
-        let content = column![
-            text_input("Email *", &self.email)
-                .id("email-input")
+        let fields = column![
+            column![
+                text("Email").size(13),
+                text_input("you@example.com", &self.email)
+                    .padding([9, 10])
+                    .id("email-input")
+                    .on_submit(Submit)
+                    .on_input(EmailEdited),
+            ]
+            .spacing(4),
+            column![
+                text("Password").size(13),
+                text_input("Enter your password", &self.password)
+                    .padding([9, 10])
+                    .id("password-input")
+                    .secure(true)
+                    .on_submit(Submit)
+                    .on_input(PasswordEdited),
+            ]
+            .spacing(4),
+            column![
+                text("Profile name (optional)").size(13),
+                text_input(
+                    "Use your email",
+                    self.profile_name.as_ref().unwrap_or(&self.email)
+                )
+                .padding([9, 10])
+                .id("profile-name-input")
                 .on_submit(Submit)
-                .on_input(EmailEdited),
-            text_input("Password *", &self.password)
-                .id("password-input")
-                .secure(true)
-                .on_submit(Submit)
-                .on_input(PasswordEdited),
-            text_input(
-                "Profile name",
-                self.profile_name.as_ref().unwrap_or(&self.email)
-            )
-            .id("profile-name-input")
-            .on_submit(Submit)
-            .on_input(ProfileNameEdited),
-            button("Login").on_press(Submit).style(button::primary),
-            text(&self.error).style(text::danger)
+                .on_input(ProfileNameEdited),
+            ]
+            .spacing(4),
+            button(container(text("Sign in")).center_x(Fill))
+                .padding([10, 14])
+                .width(Fill)
+                .on_press(Submit),
         ]
-        .spacing(10);
+        .push_maybe(
+            (!self.error.is_empty())
+                .then(|| text(&self.error).style(text::danger)),
+        )
+        .spacing(14);
 
-        scrollable(container(content).center_x(Fill).padding(40)).into()
+        let content = column![
+            text("Toggl Tracker").size(28),
+            text("Sign in to your Toggl Track account.").size(14),
+            container(fields).style(container::rounded_box).padding(18),
+        ]
+        .spacing(14)
+        .max_width(360);
+
+        scrollable(container(content).center_x(Fill).padding([40, 20])).into()
     }
 
     fn update(

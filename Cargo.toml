@@ -36,3 +36,7 @@ version = "0.3.5"
 [profile.release]
 lto = true
 strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.24.9", default-features = false, features = ["png"] }
+ksni = "0.3"

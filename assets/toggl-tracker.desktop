@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Toggl Tracker
+Comment=Track time in Toggl Track
+Exec=toggl-tracker
+Icon=toggl-tracker
+Terminal=false
+Categories=Office;ProjectManagement;
+StartupWMClass=toggl-tracker
+Actions=ToggleWindow;ToggleTimer;
+
+[Desktop Action ToggleWindow]
+Name=Show or hide Toggl Tracker
+Exec=toggl-tracker toggle-window
+
+[Desktop Action ToggleTimer]
+Name=Start or stop the timer
+Exec=toggl-tracker toggle-timer
